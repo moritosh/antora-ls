@@ -14,6 +14,9 @@
 // builds progress, and `ANTORA_PREVIEW_REVEAL <json>` when a block is double-clicked in the browser
 // (the editor shows its source line); logs go to stderr. Only Node built-ins are used, so it runs
 // under Bun or Node.
+//
+// Mermaid blocks that no diagram extension of the site handles are drawn in the browser with Pele
+// (https://pele.run): the project's own `pele` package, else `pele.global.js` next to this script.
 
 const fs = require('node:fs')
 const http = require('node:http')
@@ -63,7 +66,7 @@ function register () {
       for (const cv of component.versions) {
         cv.asciidoc = Object.assign({}, cv.asciidoc, {
           sourcemap: true,
-          extensions: [...(cv.asciidoc?.extensions || []), lineMarker],
+          extensions: [...(cv.asciidoc?.extensions || []), lineMarker, mermaidMarker],
         })
       }
     }
@@ -110,6 +113,35 @@ const lineMarker = {
       })
     })
   },
+}
+
+/** Marks the Mermaid blocks that no diagram extension (Kroki, asciidoctor-diagram) took, which
+ * are left as listings, for the browser to draw. `[source,mermaid]` stays code. */
+const mermaidMarker = {
+  register (registry) {
+    registry.treeProcessor(function () {
+      this.process((doc) => {
+        for (const block of doc.findBy()) {
+          if (block.getStyle() !== 'mermaid' || !MERMAID_CONTEXTS.has(block.getContext())) continue
+          block.addRole('preview-mermaid')
+          // A paragraph's text must reach the page as written, as a listing's does.
+          if (block.getContext() === 'paragraph') {
+            for (const sub of [...block.getSubstitutions()]) if (sub !== 'specialcharacters') block.removeSubstitution(sub)
+          }
+        }
+      })
+    })
+  },
+}
+const MERMAID_CONTEXTS = new Set(['listing', 'literal', 'paragraph'])
+
+/** Pele's browser build: the project's own, else the copy an editor bundles with this script. */
+function peleScript () {
+  try {
+    return createRequire(S.playbookFile).resolve('pele/global')
+  } catch {}
+  const bundled = path.join(__dirname, 'pele.global.js')
+  return fs.existsSync(bundled) ? bundled : undefined
 }
 
 // --- Building ---------------------------------------------------------------------------
@@ -392,6 +424,55 @@ const CLIENT = `(() => {
     if (nav) swap('.nav-menu', next)
     document.title = next.title
     document.querySelectorAll('article.doc pre.highlight code').forEach((el) => window.hljs?.highlightElement?.(el))
+    renderDiagrams()
+  }
+  // Mermaid blocks, drawn with Pele, loaded on the first page that has one. A new article reuses
+  // the diagrams of the one it replaces, in order, so a diagram stays in place while it's edited
+  // and Pele shows a syntax error over the last good drawing.
+  let pele, diagrams = []
+  const loadPele = () => (pele ??= new Promise((resolve, reject) => {
+    const script = document.createElement('script')
+    script.src = '/__preview/pele.js'
+    script.onload = () => (window.pele?.mount ? resolve(window.pele) : reject(new Error('pele.mount is missing')))
+    script.onerror = () => reject(new Error('Pele is not available'))
+    document.head.append(script)
+  }))
+  async function renderDiagrams () {
+    if (document.querySelector('.preview-mermaid')) {
+      let lib
+      try {
+        lib = await loadPele()
+      } catch (err) {
+        return console.warn('[antora-preview] Mermaid blocks are shown as text: ' + err.message)
+      }
+      const spare = diagrams.filter((d) => !d.el.isConnected)
+      diagrams = diagrams.filter((d) => d.el.isConnected)
+      for (const block of document.querySelectorAll('.preview-mermaid')) {
+        const source = block.querySelector('pre, p')
+        if (!source || block.querySelector('.preview-mermaid-diagram')) continue
+        const text = source.textContent
+        let d = spare.shift()
+        if (d) {
+          source.after(d.el)
+          if (d.mounted.source !== text) d.mounted.update(text)
+        } else {
+          const el = document.createElement('div')
+          el.className = 'preview-mermaid-diagram'
+          source.after(el)
+          try {
+            d = { el, mounted: lib.mount(el, text) }
+          } catch (err) {
+            el.remove()
+            console.warn('[antora-preview] can\\'t draw a Mermaid block: ' + err.message)
+            continue
+          }
+        }
+        source.style.display = 'none'
+        diagrams.push(d)
+      }
+    }
+    for (const d of diagrams) if (!d.el.isConnected) d.mounted.destroy()
+    diagrams = diagrams.filter((d) => d.el.isConnected)
   }
   let badge
   const show = (text, failed) => {
@@ -433,6 +514,7 @@ const CLIENT = `(() => {
   })
   const m = location.hash.match(/^#preview-line-(\\d+)$/)
   if (m) addEventListener('load', () => scrollToLine(+m[1]))
+  renderDiagrams()
   connect()
 })()`
 
@@ -546,6 +628,10 @@ function api (req, res, url) {
   const route = url.pathname.slice('/__preview/'.length)
   if (route === 'client.js') return reply(res, 200, TYPES['.js'], CLIENT)
   if (route === 'ping') return reply(res, 204, 'text/plain', '')
+  if (route === 'pele.js') {
+    const file = peleScript()
+    return file ? reply(res, 200, TYPES['.js'], fs.readFileSync(file)) : reply(res, 404, 'text/plain', 'Pele not found')
+  }
   if (route === 'events') {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' })
     res.write(': connected\n\n')
